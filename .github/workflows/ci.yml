@@ -10,6 +10,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       
+      - name: Download Scintilla DLL
+        run: |
+          Invoke-WebRequest -Uri "https://www.scintilla.org/wscite570.zip" -OutFile "scite.zip"
+          Expand-Archive -Path "scite.zip" -DestinationPath "scite_extracted"
+          Copy-Item -Path "scite_extracted\bin\SciLexer.dll" -Destination "crates\app\"
+          
       - name: Check code
         run: cargo check
         
@@ -20,4 +26,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pylite-windows-exe
-          path: target/release/pylite.exe
+          path: |
+            target/release/pylite.exe
+            crates/app/SciLexer.dll
