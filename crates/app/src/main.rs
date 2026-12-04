@@ -55,6 +55,11 @@ const SCI_GETLENGTH: u32 = 2006;
 const SCI_GETTEXT: u32 = 2182;
 const SCI_SETTEXT: u32 = 2181;
 const SCI_SETREADONLY: u32 = 2171;
+const SCI_SETCODEPAGE: u32 = 2037;     // برای UTF-8
+const SCI_GETMODIFY: u32 = 2159;       // برای چک کردن تغییرات
+const SCI_SETSAVEPOINT: u32 = 2014;    // برای تنظیم وضعیت ذخیره‌شده
+
+const SC_CP_UTF8: usize = 65001;
 
 const STYLE_DEFAULT: usize = 32;
 const STYLE_LINENUMBER: usize = 33;
@@ -89,10 +94,39 @@ fn rgb(r: u8, g: u8, b: u8) -> isize {
 }
 
 // ============================================================
+// UI Updates (عنوان پنجره)
+// ============================================================
+unsafe fn update_window_title(hwnd: HWND, editor: HWND) {
+    let path_opt = current_file().lock().unwrap().clone();
+    let mut title = String::from("PyLite - ");
+    
+    if let Some(path) = path_opt {
+        if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+            title.push_str(filename);
+        }
+    } else {
+        title.push_str("Untitled");
+    }
+
+    let is_dirty = SendMessageW(editor, SCI_GETMODIFY, WPARAM(0), LPARAM(0)).0 != 0;
+    if is_dirty {
+        title.push_str(" *");
+    }
+
+    let title_h = HSTRING::from(title);
+    SetWindowTextW(hwnd, &title_h);
+}
+
+// ============================================================
 // Editor Configuration
 // ============================================================
 unsafe fn configure_editor(hwnd: HWND, is_output: bool) {
-    SendMessageW(hwnd, SCI_STYLESETFONT, WPARAM(STYLE_DEFAULT), LPARAM(w!("Consolas").as_ptr() as isize));
+    // تنظیم کدپیج به UTF-8
+    SendMessageW(hwnd, SCI_SETCODEPAGE, WPARAM(SC_CP_UTF8), LPARAM(0));
+
+    // تنظیم فونت به صورت UTF-8 String (بایت)
+    let font = b"Consolas\0";
+    SendMessageW(hwnd, SCI_STYLESETFONT, WPARAM(STYLE_DEFAULT), LPARAM(font.as_ptr() as isize));
     SendMessageW(hwnd, SCI_STYLESETSIZE, WPARAM(STYLE_DEFAULT), LPARAM(12));
     SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(STYLE_DEFAULT), LPARAM(rgb(212, 212, 212)));
     SendMessageW(hwnd, SCI_STYLESETBACK, WPARAM(STYLE_DEFAULT), LPARAM(rgb(30, 30, 30)));
@@ -160,8 +194,10 @@ extern "system" fn run_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_CREATE => {
                 if let Ok(editor) = create_scintilla(hwnd, true) {
                     SetWindowLongPtrW(hwnd, EDITOR_USERDATA, editor.0 as isize);
+                    LRESULT(0)
+                } else {
+                    LRESULT(-1) // اگر ساخت ادیتور شکست خورد، پنجره ساخته نشود
                 }
-                LRESULT(0)
             }
             WM_SIZE => {
                 let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
@@ -205,6 +241,14 @@ unsafe fn create_main_menu(hwnd: HWND) -> Result<()> {
 }
 
 unsafe fn open_file(hwnd: HWND, editor: HWND) {
+    // 1. بررسی تغییرات ذخیره‌نشده
+    let is_dirty = SendMessageW(editor, SCI_GETMODIFY, WPARAM(0), LPARAM(0)).0 != 0;
+    if is_dirty {
+        let res = MessageBoxW(hwnd, w!("Do you want to discard unsaved changes?"), w!("Unsaved Changes"), MB_YESNO | MB_ICONWARNING);
+        if res != IDYES { return; }
+    }
+
+    // 2. باز کردن دیالوگ
     let mut file_buffer = [0u16; 1024];
     let mut filter: Vec<u16> = "Python Files (*.py)\0*.py\0All Files (*.*)\0*.*\0\0".encode_utf16().collect();
     
@@ -223,16 +267,27 @@ unsafe fn open_file(hwnd: HWND, editor: HWND) {
         let clean_path = path_str.trim_end_matches('\0');
         let path = PathBuf::from(clean_path);
         
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let mut content_u8 = content.into_bytes();
-            content_u8.push(0);
-            SendMessageW(editor, SCI_SETTEXT, WPARAM(0), LPARAM(content_u8.as_ptr() as isize));
-            *current_file().lock().unwrap() = Some(path);
+        // 3. خواندن با مدیریت خطا
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let mut content_u8 = content.into_bytes();
+                content_u8.push(0);
+                SendMessageW(editor, SCI_SETTEXT, WPARAM(0), LPARAM(content_u8.as_ptr() as isize));
+                
+                // 4. تنظیمات پس از باز کردن
+                SendMessageW(editor, SCI_SETSAVEPOINT, WPARAM(0), LPARAM(0));
+                *current_file().lock().unwrap() = Some(path);
+                update_window_title(hwnd, editor);
+            }
+            Err(e) => {
+                let msg = HSTRING::from(format!("Failed to open file:\n{}", e));
+                MessageBoxW(hwnd, &msg, w!("Error"), MB_OK | MB_ICONERROR);
+            }
         }
     }
 }
 
-unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
+unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) -> bool {
     let mut path_opt = current_file().lock().unwrap().clone();
     
     if path_opt.is_none() || save_as {
@@ -253,11 +308,9 @@ unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
         if GetSaveFileNameW(&mut ofn).as_bool() {
             let path_str = String::from_utf16_lossy(&file_buffer);
             let clean_path = path_str.trim_end_matches('\0');
-            let path = PathBuf::from(clean_path);
-            path_opt = Some(path.clone());
-            *current_file().lock().unwrap() = Some(path);
+            path_opt = Some(PathBuf::from(clean_path));
         } else {
-            return;
+            return false; // کاربر لغو کرد
         }
     }
 
@@ -265,35 +318,53 @@ unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
         let len = SendMessageW(editor, SCI_GETLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
         let mut buffer = vec![0u8; len + 1];
         SendMessageW(editor, SCI_GETTEXT, WPARAM(len + 1), LPARAM(buffer.as_mut_ptr() as isize));
-        let text = String::from_utf8_lossy(&buffer[..len]);
-        let _ = std::fs::write(path, text.as_bytes());
+        
+        // 1. ذخیره فایل (با مدیریت خطا)
+        match std::fs::write(&path, &buffer[..len]) {
+            Ok(_) => {
+                // 2. فقط بعد از موفقیت، مسیر رو ثبت کن
+                *current_file().lock().unwrap() = Some(path);
+                SendMessageW(editor, SCI_SETSAVEPOINT, WPARAM(0), LPARAM(0)); // غیرفعال کردن Dirty State
+                update_window_title(hwnd, editor);
+                true
+            }
+            Err(e) => {
+                let msg = HSTRING::from(format!("Failed to save file:\n{}", e));
+                MessageBoxW(hwnd, &msg, w!("Error"), MB_OK | MB_ICONERROR);
+                false
+            }
+        }
+    } else {
+        false
     }
 }
 
 // ============================================================
-// Run Script (Threaded)
+// Run Script
 // ============================================================
 unsafe fn run_script(hwnd: HWND, editor: HWND) {
+    // 1. چک کردن اینکه فایل ذخیره شده
     let mut path_opt = current_file().lock().unwrap().clone();
-    
-    if path_opt.is_none() {
-        save_file(hwnd, editor, true);
+    let is_dirty = SendMessageW(editor, SCI_GETMODIFY, WPARAM(0), LPARAM(0)).0 != 0;
+
+    if path_opt.is_none() || is_dirty {
+        if !save_file(hwnd, editor, false) {
+            return; // اگر کاربر لغو کرد یا خطا داد، اجرا نکن
+        }
         path_opt = current_file().lock().unwrap().clone();
-        if path_opt.is_none() { return; }
     }
 
     if let Some(path) = path_opt {
-        // ذخیره آخرین تغییرات
-        let len = SendMessageW(editor, SCI_GETLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
-        let mut buffer = vec![0u8; len + 1];
-        SendMessageW(editor, SCI_GETTEXT, WPARAM(len + 1), LPARAM(buffer.as_mut_ptr() as isize));
-        let text = String::from_utf8_lossy(&buffer[..len]);
-        let _ = std::fs::write(&path, text.as_bytes());
-
-        // اجرای کد در یک Thread جداگانه تا UI قفل نکنه
         let hwnd_val = hwnd.0 as isize;
         std::thread::spawn(move || {
-            let output = Command::new("python").arg(&path).output();
+            let output = Command::new("python")
+                .env("PYTHONIOENCODING", "utf-8") // مجبور کردن پایتون به خروجی UTF-8
+                .arg("-X")
+                .arg("utf8")                      // فعال کردن حالت UTF-8 در پایتون
+                .arg("-u")                        // جلوگیری از بافر شدن خروجی
+                .arg(&path)
+                .current_dir(path.parent().unwrap_or(std::path::Path::new(".")))
+                .output();
 
             let (stdout, stderr) = match output {
                 Ok(out) => (
@@ -305,7 +376,6 @@ unsafe fn run_script(hwnd: HWND, editor: HWND) {
 
             let full_output = format!("--- STDOUT ---\r\n{}\r\n--- STDERR ---\r\n{}", stdout, stderr).into_bytes();
             
-            // ارسال خروجی به Thread اصلی با استفاده از Pointer
             let boxed_output = Box::new(full_output);
             let ptr = Box::into_raw(boxed_output);
             
@@ -332,24 +402,23 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     Err(_) => LRESULT(-1),
                 }
             }
-            // دریافت خروجی از Thread
             WM_OUTPUT_READY => {
                 let ptr = lparam.0 as *mut Vec<u8>;
                 let mut full_output = Box::from_raw(ptr);
                 full_output.push(0); // Null terminate
 
-                let instance = GetModuleHandleW(None).unwrap();
-                
-                if let Ok(run_hwnd) = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(), RUN_CLASS, RUN_TITLE,
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                    CW_USEDEFAULT, CW_USEDEFAULT, 800, 500,
-                    None, None, instance, None,
-                ) {
-                    if let Ok(output_editor) = FindWindowExW(run_hwnd, None, w!("Scintilla"), None) {
-                        SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(0), LPARAM(0));
-                        SendMessageW(output_editor, SCI_SETTEXT, WPARAM(0), LPARAM(full_output.as_ptr() as isize));
-                        SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(1), LPARAM(0));
+                if let Ok(instance) = GetModuleHandleW(None) {
+                    if let Ok(run_hwnd) = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(), RUN_CLASS, RUN_TITLE,
+                        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                        CW_USEDEFAULT, CW_USEDEFAULT, 800, 500,
+                        None, None, instance, None,
+                    ) {
+                        if let Ok(output_editor) = FindWindowExW(run_hwnd, None, w!("Scintilla"), None) {
+                            SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(0), LPARAM(0));
+                            SendMessageW(output_editor, SCI_SETTEXT, WPARAM(0), LPARAM(full_output.as_ptr() as isize));
+                            SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(1), LPARAM(0));
+                        }
                     }
                 }
                 LRESULT(0)
@@ -372,6 +441,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 LRESULT(0)
             }
+            // به‌روزرسانی عنوان پنجره هنگام تایپ کردن
             WM_COMMAND => {
                 let command_id = wparam.0 & 0xFFFF;
                 let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
@@ -379,15 +449,36 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
                 match command_id {
                     MENU_OPEN_ID => open_file(hwnd, editor),
-                    MENU_SAVE_ID => save_file(hwnd, editor, false),
-                    MENU_SAVE_AS_ID => save_file(hwnd, editor, true),
+                    MENU_SAVE_ID => { save_file(hwnd, editor, false); }
+                    MENU_SAVE_AS_ID => { save_file(hwnd, editor, true); }
                     MENU_RUN_ID => run_script(hwnd, editor),
                     MENU_EXIT_ID => { let _ = DestroyWindow(hwnd); }
                     _ => {}
                 }
                 LRESULT(0)
             }
+            // بروزرسانی عنوان در هنگام تغییر متن (Dirty State)
+            WM_NOTIFY => {
+                let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
+                let editor = HWND(raw as *mut c_void);
+                // بررسی اینکه آیا پیام از طرف Scintilla است یا نه
+                // SCN_MODIFIED = 2008 (برای سادگی از عنوان استفاده می‌کنیم)
+                update_window_title(hwnd, editor);
+                LRESULT(0)
+            }
             WM_CLOSE => {
+                let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
+                let editor = HWND(raw as *mut c_void);
+                let is_dirty = SendMessageW(editor, SCI_GETMODIFY, WPARAM(0), LPARAM(0)).0 != 0;
+
+                if is_dirty {
+                    let res = MessageBoxW(hwnd, w!("Do you want to save changes before closing?"), w!("Unsaved Changes"), MB_YESNOCANCEL | MB_ICONWARNING);
+                    if res == IDYES {
+                        if !save_file(hwnd, editor, false) { return LRESULT(0); } // اگر ذخیره لغو شد، بسته نشود
+                    } else if res == IDCANCEL {
+                        return LRESULT(0);
+                    }
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
