@@ -3,13 +3,14 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::process::Command;
 
 use windows::{
     core::*,
     Win32::Foundation::*,
     Win32::Graphics::Gdi::*,
     Win32::System::LibraryLoader::*,
-    Win32::UI::Controls::Dialogs::*, // مسیر درست برای دیالوگ‌ها
+    Win32::UI::Controls::Dialogs::*,
     Win32::UI::Input::KeyboardAndMouse::*,
     Win32::UI::WindowsAndMessaging::*,
 };
@@ -83,6 +84,7 @@ const MENU_EXIT_ID: usize = 1001;
 const MENU_OPEN_ID: usize = 1002;
 const MENU_SAVE_ID: usize = 1003;
 const MENU_SAVE_AS_ID: usize = 1004;
+const MENU_RUN_ID: usize = 1005;
 
 fn rgb(r: u8, g: u8, b: u8) -> isize {
     (r as isize) | ((g as isize) << 8) | ((b as isize) << 16)
@@ -167,6 +169,7 @@ unsafe fn create_editor(parent: HWND) -> Result<HWND> {
 unsafe fn create_main_menu(hwnd: HWND) -> Result<()> {
     let menu = CreateMenu()?;
     let file_menu = CreatePopupMenu()?;
+    let run_menu = CreatePopupMenu()?;
     
     AppendMenuW(file_menu, MF_STRING, MENU_OPEN_ID, w!("&Open"))?;
     AppendMenuW(file_menu, MF_STRING, MENU_SAVE_ID, w!("&Save"))?;
@@ -174,7 +177,10 @@ unsafe fn create_main_menu(hwnd: HWND) -> Result<()> {
     AppendMenuW(file_menu, MF_SEPARATOR, 0, w!(""))?;
     AppendMenuW(file_menu, MF_STRING, MENU_EXIT_ID, w!("E&xit"))?;
     
+    AppendMenuW(run_menu, MF_STRING, MENU_RUN_ID, w!("&Run"))?;
+    
     AppendMenuW(menu, MF_POPUP, file_menu.0 as usize, w!("&File"))?;
+    AppendMenuW(menu, MF_POPUP, run_menu.0 as usize, w!("&Run"))?;
     SetMenu(hwnd, menu)?;
     Ok(())
 }
@@ -197,7 +203,6 @@ unsafe fn open_file(hwnd: HWND, editor: HWND) {
     };
 
     if GetOpenFileNameW(&mut ofn).as_bool() {
-        // تبدیل مسیر خوانده شده به String
         let path_str = String::from_utf16_lossy(&file_buffer);
         let clean_path = path_str.trim_end_matches('\0');
         let path = PathBuf::from(clean_path);
@@ -235,7 +240,7 @@ unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
             path_opt = Some(path.clone());
             *current_file().lock().unwrap() = Some(path);
         } else {
-            return; // کاربر لغو کرد
+            return;
         }
     }
 
@@ -245,6 +250,49 @@ unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
         SendMessageW(editor, SCI_GETTEXT, WPARAM(len + 1), LPARAM(buffer.as_mut_ptr() as isize));
         let text = String::from_utf8_lossy(&buffer[..len]);
         let _ = std::fs::write(path, text.as_bytes());
+    }
+}
+
+// ============================================================
+// Run Script
+// ============================================================
+unsafe fn run_script(hwnd: HWND, editor: HWND) {
+    let mut path_opt = current_file().lock().unwrap().clone();
+    
+    // اگر فایل ذخیره نشده، از کاربر می‌خواهیم ذخیره کند
+    if path_opt.is_none() {
+        save_file(hwnd, editor, true);
+        path_opt = current_file().lock().unwrap().clone();
+        if path_opt.is_none() { return; }
+    }
+
+    if let Some(path) = path_opt {
+        // ذخیره آخرین تغییرات قبل از اجرا
+        let len = SendMessageW(editor, SCI_GETLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
+        let mut buffer = vec![0u8; len + 1];
+        SendMessageW(editor, SCI_GETTEXT, WPARAM(len + 1), LPARAM(buffer.as_mut_ptr() as isize));
+        let text = String::from_utf8_lossy(&buffer[..len]);
+        let _ = std::fs::write(&path, text.as_bytes());
+
+        // اجرای پایتون
+        let output = Command::new("python")
+            .arg(&path)
+            .output();
+
+        match output {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                
+                let msg = format!("--- STDOUT ---\n{}\n\n--- STDERR ---\n{}", stdout, stderr);
+                let msg_h = HSTRING::from(msg);
+                MessageBoxW(hwnd, &msg_h, w!("Run Output"), MB_OK | MB_ICONINFORMATION);
+            }
+            Err(e) => {
+                let msg_h = HSTRING::from(format!("Failed to run Python: {}", e));
+                MessageBoxW(hwnd, &msg_h, w!("Error"), MB_OK | MB_ICONERROR);
+            }
+        }
     }
 }
 
@@ -291,6 +339,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     MENU_OPEN_ID => open_file(hwnd, editor),
                     MENU_SAVE_ID => save_file(hwnd, editor, false),
                     MENU_SAVE_AS_ID => save_file(hwnd, editor, true),
+                    MENU_RUN_ID => run_script(hwnd, editor),
                     MENU_EXIT_ID => { let _ = DestroyWindow(hwnd); }
                     _ => {}
                 }
