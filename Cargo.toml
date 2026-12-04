@@ -1,7 +1,6 @@
-[package]
-name = "pylite"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/app",
+]

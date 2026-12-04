@@ -15,8 +15,13 @@ dependencies = [
 name = "pylite"
 version = "0.1.0"
 dependencies = [
+ "pylite-core",
  "windows",
 ]
+
+[[package]]
+name = "pylite-core"
+version = "0.1.0"
 
 [[package]]
 name = "quote"
