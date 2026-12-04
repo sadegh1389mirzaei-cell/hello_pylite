@@ -2,8 +2,8 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use windows::{
     core::*,
@@ -16,7 +16,12 @@ use windows::{
 };
 
 // ============================================================
-// وضعیت برنامه (مسیر فایل فعلی)
+// پیام‌های سفارشی
+// ============================================================
+const WM_OUTPUT_READY: u32 = WM_APP + 1;
+
+// ============================================================
+// وضعیت برنامه
 // ============================================================
 static CURRENT_FILE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 fn current_file() -> &'static Mutex<Option<PathBuf>> {
@@ -24,7 +29,7 @@ fn current_file() -> &'static Mutex<Option<PathBuf>> {
 }
 
 // ============================================================
-// Scintilla Messages
+// Scintilla Messages & Styles
 // ============================================================
 const SCI_STYLECLEARALL: u32 = 2050;
 const SCI_STYLESETFORE: u32 = 2051;
@@ -49,35 +54,28 @@ const SCI_SETWRAPMODE: u32 = 2268;
 const SCI_GETLENGTH: u32 = 2006;
 const SCI_GETTEXT: u32 = 2182;
 const SCI_SETTEXT: u32 = 2181;
+const SCI_SETREADONLY: u32 = 2171;
 
-// ============================================================
-// Scintilla Styles
-// ============================================================
 const STYLE_DEFAULT: usize = 32;
 const STYLE_LINENUMBER: usize = 33;
 const SC_MARGIN_NUMBER: isize = 1;
 
 const SCE_P_COMMENTLINE: usize = 1;
+const SCE_P_COMMENTBLOCK: usize = 12;
 const SCE_P_NUMBER: usize = 2;
 const SCE_P_STRING: usize = 3;
 const SCE_P_CHARACTER: usize = 4;
 const SCE_P_WORD: usize = 5;
-const SCE_P_TRIPLE: usize = 6;
-const SCE_P_TRIPLEDOUBLE: usize = 7;
 const SCE_P_CLASSNAME: usize = 8;
 const SCE_P_DEFNAME: usize = 9;
-const SCE_P_OPERATOR: usize = 10;
-const SCE_P_IDENTIFIER: usize = 11;
-const SCE_P_COMMENTBLOCK: usize = 12;
-const SCE_P_STRINGEOL: usize = 13;
-const SCE_P_WORD2: usize = 14;
-const SCE_P_DECORATOR: usize = 15;
 
 // ============================================================
 // Application Constants
 // ============================================================
-const WINDOW_CLASS: PCWSTR = w!("PyLiteWindowClass");
+const MAIN_CLASS: PCWSTR = w!("PyLiteMainClass");
+const RUN_CLASS: PCWSTR = w!("PyLiteRunClass");
 const WINDOW_TITLE: PCWSTR = w!("PyLite - Python Editor");
+const RUN_TITLE: PCWSTR = w!("PyLite - Output");
 const EDITOR_USERDATA: WINDOW_LONG_PTR_INDEX = GWLP_USERDATA;
 
 const MENU_EXIT_ID: usize = 1001;
@@ -90,57 +88,44 @@ fn rgb(r: u8, g: u8, b: u8) -> isize {
     (r as isize) | ((g as isize) << 8) | ((b as isize) << 16)
 }
 
-fn set_style_fore(hwnd: HWND, style: usize, r: u8, g: u8, b: u8) {
-    unsafe { SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(style), LPARAM(rgb(r, g, b))); }
-}
-fn set_style_back(hwnd: HWND, style: usize, r: u8, g: u8, b: u8) {
-    unsafe { SendMessageW(hwnd, SCI_STYLESETBACK, WPARAM(style), LPARAM(rgb(r, g, b))); }
-}
-
-unsafe fn configure_editor(hwnd: HWND) {
+// ============================================================
+// Editor Configuration
+// ============================================================
+unsafe fn configure_editor(hwnd: HWND, is_output: bool) {
     SendMessageW(hwnd, SCI_STYLESETFONT, WPARAM(STYLE_DEFAULT), LPARAM(w!("Consolas").as_ptr() as isize));
     SendMessageW(hwnd, SCI_STYLESETSIZE, WPARAM(STYLE_DEFAULT), LPARAM(12));
     SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(STYLE_DEFAULT), LPARAM(rgb(212, 212, 212)));
     SendMessageW(hwnd, SCI_STYLESETBACK, WPARAM(STYLE_DEFAULT), LPARAM(rgb(30, 30, 30)));
     SendMessageW(hwnd, SCI_STYLECLEARALL, WPARAM(0), LPARAM(0));
 
-    let language = b"python\0";
-    SendMessageW(hwnd, SCI_SETLEXERLANGUAGE, WPARAM(0), LPARAM(language.as_ptr() as isize));
+    if !is_output {
+        let language = b"python\0";
+        SendMessageW(hwnd, SCI_SETLEXERLANGUAGE, WPARAM(0), LPARAM(language.as_ptr() as isize));
 
-    let keywords = concat!(
-        "False None True ",
-        "and as assert async await break class continue ",
-        "def del elif else except finally for from global ",
-        "if import in is lambda nonlocal not or pass ",
-        "raise return try while with yield"
-    );
-    let mut keyword_bytes = keywords.as_bytes().to_vec();
-    keyword_bytes.push(0);
-    SendMessageW(hwnd, SCI_SETKEYWORDS, WPARAM(0), LPARAM(keyword_bytes.as_ptr() as isize));
+        let keywords = concat!(
+            "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield"
+        );
+        let mut keyword_bytes = keywords.as_bytes().to_vec();
+        keyword_bytes.push(0);
+        SendMessageW(hwnd, SCI_SETKEYWORDS, WPARAM(0), LPARAM(keyword_bytes.as_ptr() as isize));
 
-    set_style_fore(hwnd, SCE_P_COMMENTLINE, 106, 153, 106);
-    set_style_fore(hwnd, SCE_P_COMMENTBLOCK, 106, 153, 106);
-    set_style_fore(hwnd, SCE_P_NUMBER, 181, 206, 168);
-    set_style_fore(hwnd, SCE_P_STRING, 206, 145, 120);
-    set_style_fore(hwnd, SCE_P_CHARACTER, 206, 145, 120);
-    set_style_fore(hwnd, SCE_P_TRIPLE, 206, 145, 120);
-    set_style_fore(hwnd, SCE_P_TRIPLEDOUBLE, 206, 145, 120);
-    set_style_fore(hwnd, SCE_P_STRINGEOL, 255, 100, 100);
-    set_style_fore(hwnd, SCE_P_WORD, 86, 156, 214);
-    SendMessageW(hwnd, SCI_STYLESETBOLD, WPARAM(SCE_P_WORD), LPARAM(1));
-    set_style_fore(hwnd, SCE_P_WORD2, 197, 134, 192);
-    set_style_fore(hwnd, SCE_P_CLASSNAME, 220, 220, 170);
-    SendMessageW(hwnd, SCI_STYLESETBOLD, WPARAM(SCE_P_CLASSNAME), LPARAM(1));
-    set_style_fore(hwnd, SCE_P_DEFNAME, 220, 220, 170);
-    SendMessageW(hwnd, SCI_STYLESETBOLD, WPARAM(SCE_P_DEFNAME), LPARAM(1));
-    set_style_fore(hwnd, SCE_P_OPERATOR, 212, 212, 212);
-    set_style_fore(hwnd, SCE_P_DECORATOR, 197, 134, 192);
-    set_style_fore(hwnd, SCE_P_IDENTIFIER, 212, 212, 212);
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_COMMENTLINE), LPARAM(rgb(106, 153, 106)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_COMMENTBLOCK), LPARAM(rgb(106, 153, 106)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_NUMBER), LPARAM(rgb(181, 206, 168)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_STRING), LPARAM(rgb(206, 145, 120)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_CHARACTER), LPARAM(rgb(206, 145, 120)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_WORD), LPARAM(rgb(86, 156, 214)));
+        SendMessageW(hwnd, SCI_STYLESETBOLD, WPARAM(SCE_P_WORD), LPARAM(1));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_CLASSNAME), LPARAM(rgb(220, 220, 170)));
+        SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(SCE_P_DEFNAME), LPARAM(rgb(220, 220, 170)));
+    } else {
+        SendMessageW(hwnd, SCI_SETREADONLY, WPARAM(1), LPARAM(0));
+    }
 
     SendMessageW(hwnd, SCI_SETMARGINTYPEN, WPARAM(0), LPARAM(SC_MARGIN_NUMBER));
     SendMessageW(hwnd, SCI_SETMARGINWIDTHN, WPARAM(0), LPARAM(42));
-    set_style_fore(hwnd, STYLE_LINENUMBER, 133, 133, 133);
-    set_style_back(hwnd, STYLE_LINENUMBER, 37, 37, 38);
+    SendMessageW(hwnd, SCI_STYLESETFORE, WPARAM(STYLE_LINENUMBER), LPARAM(rgb(133, 133, 133)));
+    SendMessageW(hwnd, SCI_STYLESETBACK, WPARAM(STYLE_LINENUMBER), LPARAM(rgb(37, 37, 38)));
 
     SendMessageW(hwnd, SCI_SETSELFORE, WPARAM(1), LPARAM(rgb(255, 255, 255)));
     SendMessageW(hwnd, SCI_SETSELBACK, WPARAM(1), LPARAM(rgb(38, 79, 120)));
@@ -155,17 +140,51 @@ unsafe fn configure_editor(hwnd: HWND) {
     SendMessageW(hwnd, SCI_COLOURISE, WPARAM(0), LPARAM(-1));
 }
 
-unsafe fn create_editor(parent: HWND) -> Result<HWND> {
+unsafe fn create_scintilla(parent: HWND, is_output: bool) -> Result<HWND> {
     let instance = GetModuleHandleW(None)?;
     let editor = CreateWindowExW(
         WINDOW_EX_STYLE::default(), w!("Scintilla"), w!(""),
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
         0, 0, 800, 600, parent, None, instance, None,
     )?;
-    configure_editor(editor);
+    configure_editor(editor, is_output);
     Ok(editor)
 }
 
+// ============================================================
+// Run Window Procedure
+// ============================================================
+extern "system" fn run_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                if let Ok(editor) = create_scintilla(hwnd, true) {
+                    SetWindowLongPtrW(hwnd, EDITOR_USERDATA, editor.0 as isize);
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
+                if raw != 0 {
+                    let editor = HWND(raw as *mut c_void);
+                    let width = (lparam.0 as u32 & 0xFFFF) as i32;
+                    let height = ((lparam.0 as u32 >> 16) & 0xFFFF) as i32;
+                    let _ = SetWindowPos(editor, None, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// ============================================================
+// Main Window Menu & File Operations
+// ============================================================
 unsafe fn create_main_menu(hwnd: HWND) -> Result<()> {
     let menu = CreateMenu()?;
     let file_menu = CreatePopupMenu()?;
@@ -185,9 +204,6 @@ unsafe fn create_main_menu(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-// ============================================================
-// File Operations
-// ============================================================
 unsafe fn open_file(hwnd: HWND, editor: HWND) {
     let mut file_buffer = [0u16; 1024];
     let mut filter: Vec<u16> = "Python Files (*.py)\0*.py\0All Files (*.*)\0*.*\0\0".encode_utf16().collect();
@@ -208,7 +224,8 @@ unsafe fn open_file(hwnd: HWND, editor: HWND) {
         let path = PathBuf::from(clean_path);
         
         if let Ok(content) = std::fs::read_to_string(&path) {
-            let content_u8 = content.as_bytes();
+            let mut content_u8 = content.into_bytes();
+            content_u8.push(0);
             SendMessageW(editor, SCI_SETTEXT, WPARAM(0), LPARAM(content_u8.as_ptr() as isize));
             *current_file().lock().unwrap() = Some(path);
         }
@@ -254,12 +271,11 @@ unsafe fn save_file(hwnd: HWND, editor: HWND, save_as: bool) {
 }
 
 // ============================================================
-// Run Script
+// Run Script (Threaded)
 // ============================================================
 unsafe fn run_script(hwnd: HWND, editor: HWND) {
     let mut path_opt = current_file().lock().unwrap().clone();
     
-    // اگر فایل ذخیره نشده، از کاربر می‌خواهیم ذخیره کند
     if path_opt.is_none() {
         save_file(hwnd, editor, true);
         path_opt = current_file().lock().unwrap().clone();
@@ -267,50 +283,76 @@ unsafe fn run_script(hwnd: HWND, editor: HWND) {
     }
 
     if let Some(path) = path_opt {
-        // ذخیره آخرین تغییرات قبل از اجرا
+        // ذخیره آخرین تغییرات
         let len = SendMessageW(editor, SCI_GETLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
         let mut buffer = vec![0u8; len + 1];
         SendMessageW(editor, SCI_GETTEXT, WPARAM(len + 1), LPARAM(buffer.as_mut_ptr() as isize));
         let text = String::from_utf8_lossy(&buffer[..len]);
         let _ = std::fs::write(&path, text.as_bytes());
 
-        // اجرای پایتون
-        let output = Command::new("python")
-            .arg(&path)
-            .output();
+        // اجرای کد در یک Thread جداگانه تا UI قفل نکنه
+        let hwnd_val = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let output = Command::new("python").arg(&path).output();
 
-        match output {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                
-                let msg = format!("--- STDOUT ---\n{}\n\n--- STDERR ---\n{}", stdout, stderr);
-                let msg_h = HSTRING::from(msg);
-                MessageBoxW(hwnd, &msg_h, w!("Run Output"), MB_OK | MB_ICONINFORMATION);
+            let (stdout, stderr) = match output {
+                Ok(out) => (
+                    String::from_utf8_lossy(&out.stdout).to_string(),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                ),
+                Err(e) => (format!("Failed to run Python: {}", e), String::new()),
+            };
+
+            let full_output = format!("--- STDOUT ---\r\n{}\r\n--- STDERR ---\r\n{}", stdout, stderr).into_bytes();
+            
+            // ارسال خروجی به Thread اصلی با استفاده از Pointer
+            let boxed_output = Box::new(full_output);
+            let ptr = Box::into_raw(boxed_output);
+            
+            unsafe {
+                PostMessageW(HWND(hwnd_val as *mut c_void), WM_OUTPUT_READY, WPARAM(0), LPARAM(ptr as isize));
             }
-            Err(e) => {
-                let msg_h = HSTRING::from(format!("Failed to run Python: {}", e));
-                MessageBoxW(hwnd, &msg_h, w!("Error"), MB_OK | MB_ICONERROR);
-            }
-        }
+        });
     }
 }
 
 // ============================================================
-// Window Procedure
+// Main Window Procedure
 // ============================================================
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => {
                 if create_main_menu(hwnd).is_err() { return LRESULT(-1); }
-                match create_editor(hwnd) {
+                match create_scintilla(hwnd, false) {
                     Ok(editor) => {
                         SetWindowLongPtrW(hwnd, EDITOR_USERDATA, editor.0 as isize);
                         LRESULT(0)
                     }
                     Err(_) => LRESULT(-1),
                 }
+            }
+            // دریافت خروجی از Thread
+            WM_OUTPUT_READY => {
+                let ptr = lparam.0 as *mut Vec<u8>;
+                let mut full_output = Box::from_raw(ptr);
+                full_output.push(0); // Null terminate
+
+                let instance = GetModuleHandleW(None).unwrap();
+                
+                if let Ok(run_hwnd) = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(), RUN_CLASS, RUN_TITLE,
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    CW_USEDEFAULT, CW_USEDEFAULT, 800, 500,
+                    None, None, instance, None,
+                ) {
+                    if let Ok(output_editor) = FindWindowExW(run_hwnd, None, w!("Scintilla"), None) {
+                        SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(0), LPARAM(0));
+                        SendMessageW(output_editor, SCI_SETTEXT, WPARAM(0), LPARAM(full_output.as_ptr() as isize));
+                        SendMessageW(output_editor, SCI_SETREADONLY, WPARAM(1), LPARAM(0));
+                    }
+                }
+                LRESULT(0)
             }
             WM_SIZE => {
                 let raw = GetWindowLongPtrW(hwnd, EDITOR_USERDATA);
@@ -367,18 +409,26 @@ fn main() -> Result<()> {
         let _scintilla_module = LoadLibraryW(w!("SciLexer.dll"))?;
         let instance = GetModuleHandleW(None)?;
 
-        let wc = WNDCLASSW {
+        let wc_main = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
-            lpszClassName: WINDOW_CLASS,
+            lpszClassName: MAIN_CLASS,
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
+        if RegisterClassW(&wc_main) == 0 { return Err(Error::from_win32()); }
 
-        if RegisterClassW(&wc) == 0 { return Err(Error::from_win32()); }
+        let wc_run = WNDCLASSW {
+            lpfnWndProc: Some(run_window_proc),
+            hInstance: instance.into(),
+            lpszClassName: RUN_CLASS,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc_run) == 0 { return Err(Error::from_win32()); }
 
         let _main_window = CreateWindowExW(
-            WINDOW_EX_STYLE::default(), WINDOW_CLASS, WINDOW_TITLE,
+            WINDOW_EX_STYLE::default(), MAIN_CLASS, WINDOW_TITLE,
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700,
             None, None, instance, None,
